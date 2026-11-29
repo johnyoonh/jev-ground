@@ -143,7 +143,7 @@ export async function loadLocalNliVerifier(runtime:unknown,options:LocalNliOptio
   if(Object.keys(model.config.id2label).sort().join(",")!=="0,1,2")throw new TypeError("Unknown NLI label indexing");
   const maxTokens=model.config.max_position_embeddings;
   if(!Number.isInteger(maxTokens)||maxTokens<1||maxTokens>32768)throw new TypeError("Missing NLI context window");
-  return new NliVerifier({model:options.modelId+"@sha256:"+options.bundleSha256,bundleSha256:options.bundleSha256,
+  return new NliVerifier({model:options.modelId+"@sha256:"+options.bundleSha256+":transformers.js-"+options.runtimeVersion+":"+options.dtype+":cpu",bundleSha256:options.bundleSha256,
     labels,maxTokens,
     async score(premise,hypothesis){
       if(r.env.allowRemoteModels!==false)throw new TypeError("Remote model loading was re-enabled");
