@@ -203,6 +203,7 @@ export class AnyJevVerifier implements Verifier {
       confidence: aggregate.confidence, evidenceIds, provider: this.decider ? "anyjev-decider" : "anyjev-tacit",
       rubricFingerprint: ANYJEV_RUBRIC_FINGERPRINT,
       raw: { configuredCheckpoint: this.checkpoint, modelIdentityAttested: false, route: aggregate.route,
+        optionOrder: [...this.optionOrder],
         passageRoutes: individual.map(d => d.route),
         ...(this.decider ? { level: this.decider.level, gatewayFingerprint: this.decider.gatewayFingerprint,
           config: result.config, diagnostics: aggregate.diagnostics, passageDiagnostics: individual.map(d => d.diagnostics) } : {}),
