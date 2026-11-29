@@ -226,9 +226,12 @@ export class JevVerifier implements BatchVerifier {
     }
 
     const client = this.getClient();
-    const state = single
-      ? { claim: inputs[0].claim, evidence }
-      : { claims: inputs.map(input => input.claim), evidence };
+    // Construct an explicit JSON record: the inferred ternary union introduces
+    // optional undefined properties, which the SDK's EntryType rejects.
+    const state: Record<string, string | string[] | typeof evidence> = {};
+    if (single) state.claim = inputs[0].claim;
+    else state.claims = inputs.map(input => input.claim);
+    state.evidence = evidence;
     this.beforeRequest?.({
       model: this.model, claimCount: inputs.length,
       questionCount: Object.keys(questions).length,

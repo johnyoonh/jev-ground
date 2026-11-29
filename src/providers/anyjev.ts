@@ -132,7 +132,11 @@ export class AnyJevVerifier implements Verifier {
       method: "POST", redirect: "error", headers: { "Content-Type": "application/json" },
       body, signal: AbortSignal.timeout(this.timeoutMs),
     });
-    if (!response.ok) throw new Error("AnyJev gateway HTTP " + response.status);
+    if (!response.ok) {
+      // Release the body without reading potentially sensitive error content.
+      await response.body?.cancel().catch(() => undefined);
+      throw new Error("AnyJev gateway HTTP " + response.status);
+    }
     const result = record(await readBounded(response));
     if (!Array.isArray(result?.decisions) || result.decisions.length !== items.length) {
       throw new InvalidAnyJevResponseError("Decision batch size mismatch");

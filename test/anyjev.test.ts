@@ -55,6 +55,13 @@ describe("AnyJevVerifier (offline)", () => {
     expect(() => new AnyJevVerifier({ checkpoint: "test", endpoint: "https://example.org/v1/decide" })).toThrow();
     expect(fetchImpl).not.toHaveBeenCalled();
   });
+  it("cancels unsuccessful HTTP bodies without turning errors into verdicts", async () => {
+    const cancel = vi.fn();
+    const response = new Response(new ReadableStream({ cancel }), { status: 503 });
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(response);
+    await expect(verifier(fetchImpl).verify(example)).rejects.toThrow("AnyJev gateway HTTP 503");
+    expect(cancel).toHaveBeenCalledTimes(1);
+  });
   it("does not swallow transport failures or blocked admission", async () => {
     const fetchImpl = vi.fn<typeof fetch>().mockRejectedValue(new Error("offline"));
     await expect(verifier(fetchImpl).verify(example)).rejects.toThrow("offline");
