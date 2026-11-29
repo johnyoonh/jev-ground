@@ -36,3 +36,7 @@ The gateway does not attest a model identity. The configured checkpoint is recor
 - Implement a separate locally served training-free Decider (raw vs L0; no-prior vs content-free/batch correction) with rotation diagnostics and model/checkpoint provenance.
 - Compare evidence-label quality, joint attribution, order sensitivity, selective risk, latency, Korean/English and source-swapped controls on independently labeled data; do not report mock tests as model performance.
 - Use explicit research-only integration in TheoVerify; do not replace deterministic confessional assessment or expose live calls to public visitors.
+
+## Transport and identity boundary
+
+The stock upstream Tacit gateway returns decisions in batch order without echoing request IDs or input fingerprints. This adapter retains that positional compatibility, explicitly sets `raw.decisionIdentityVerified=false`, and rejects `requireDecisionIdentity:true`. Do not use positional evidence attribution for a strict research run. Use the versioned Decider gateway for strict correlation. Each request has an independent deadline covering headers and body; `verify(input, {signal})` optionally cancels that request only. Transport, cancellation, timeout, HTTP and malformed-response failures reject, never become evidence insufficiency. Error messages omit upstream content. Cancellation releases the client response; it cannot guarantee that the local model has stopped computing.

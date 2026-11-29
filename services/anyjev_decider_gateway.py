@@ -4,6 +4,7 @@ import hashlib
 import importlib.metadata
 import json
 import math
+import re
 import socket
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -29,16 +30,23 @@ def file_sha256(path):
     return h.hexdigest()
 
 
+def item_fingerprint(item):
+    data = [item["state"], item["question"], item["options"], item["kind"]]
+    return hashlib.sha256(canonical(data).encode("utf-8")).hexdigest()
+
+
 def validate_request(req, expected):
-    if not isinstance(req, dict) or set(req) != {"gatewayFingerprint", "items"}:
+    if (not isinstance(req, dict) or set(req) != {"protocol", "gatewayFingerprint", "items"}
+            or req["protocol"] != "anyjev-decider-v2"):
         raise ValueError("request shape")
     if req["gatewayFingerprint"] != expected:
         raise ValueError("configuration mismatch")
     items = req["items"]
     if not isinstance(items, list) or not 1 <= len(items) <= MAX_ITEMS:
         raise ValueError("batch size")
+    seen = set()
     for item in items:
-        if not isinstance(item, dict) or set(item) != {"state", "question", "options", "kind"}:
+        if not isinstance(item, dict) or set(item) != {"state", "question", "options", "kind", "decisionId", "inputSha256"}:
             raise ValueError("item shape")
         opts = item["options"]
         if (item["kind"] != "choice" or not isinstance(opts, list) or len(opts) != 3
@@ -47,6 +55,12 @@ def validate_request(req, expected):
         if (not isinstance(item["state"], str) or not 1 <= len(item["state"]) <= 64_000
                 or not isinstance(item["question"], str) or not 1 <= len(item["question"]) <= 2_000):
             raise ValueError("state/question bounds")
+        decision_id = item["decisionId"]
+        if (not isinstance(decision_id, str) or not re.fullmatch(
+                r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", decision_id)
+                or decision_id in seen or item["inputSha256"] != item_fingerprint(item)):
+            raise ValueError("decision identity")
+        seen.add(decision_id)
     return items
 
 
@@ -84,8 +98,11 @@ def serialize_decision(decision, config):
 def process_request(req, config, decide):
     expected = fingerprint(config)
     items = validate_request(req, expected)
-    results = [serialize_decision(decide(item), config) for item in items]
-    return {"protocol": "anyjev-decider-v1", "config": config,
+    results = []
+    for item in items:
+        decision = serialize_decision(decide(item), config)
+        results.append({**decision, "decisionId": item["decisionId"], "inputSha256": item["inputSha256"]})
+    return {"protocol": "anyjev-decider-v2", "config": config,
             "gatewayFingerprint": expected, "decisions": results}
 
 
@@ -106,7 +123,11 @@ def make_server(port, config, decide):
             self.send_header("Cache-Control", "no-store")
             self.send_header("Connection", "close")
             self.end_headers()
-            self.wfile.write(data)
+            try:
+                self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError, socket.timeout):
+                # The client may have timed out; do not log source content or retry.
+                pass
 
         def do_POST(self):
             if (self.path != "/v1/decide" or self.headers.get("Host") != f"127.0.0.1:{self.server.server_port}"

@@ -1,4 +1,7 @@
 import { createHash } from "node:crypto";
+import { AnyJevTransportError, InvalidAnyJevResponseError, postAnyJevJson } from "./anyjev-transport.js";
+import { identifyDecisionItems, correlateDecisions } from "./anyjev-identity.js";
+export { AnyJevTransportError, InvalidAnyJevResponseError } from "./anyjev-transport.js";
 import type { Evidence, Verification, VerificationProbabilities, VerificationVerdict, Verifier, VerifyClaimInput } from "../types.js";
 
 const LABELS = ["supported", "contradicted", "insufficient"] as const;
@@ -13,11 +16,7 @@ export const ANYJEV_RUBRIC_FINGERPRINT = createHash("sha256")
   .update(JSON.stringify({ version: "anyjev-ground-v1", labels: LABELS, question: QUESTION, attribution: ATTRIBUTION }))
   .digest("hex");
 
-export class InvalidAnyJevResponseError extends Error {
-  readonly code = "ANYJEV_RESPONSE_INVALID";
-  constructor(message: string) { super(message); this.name = "InvalidAnyJevResponseError"; }
-}
-export interface DeciderConfig {
+ export interface DeciderConfig {
   level: "raw" | "L0";
   prior: "none" | "content_free";
   gatewayFingerprint: string;
@@ -32,6 +31,8 @@ export interface AnyJevVerifierOptions {
   /** Only a numeric IPv4 loopback HTTP gateway is accepted. */
   endpoint?: string;
   timeoutMs?: number;
+  /** Strict identity is required for Decider and unavailable for stock Tacit. */
+  requireDecisionIdentity?: boolean;
   fetchImpl?: typeof fetch;
   beforeRequest?: (info: { decisionCount: number; payloadBytes: number }) => void;
 }
@@ -85,25 +86,6 @@ function item(claim: string, evidence: Pick<Evidence, "id" | "text">[], attribut
   return { state: JSON.stringify({ claim, evidence }), question: QUESTION + (attribution ? " " + ATTRIBUTION : ""),
     options: [...LABELS], kind: "choice" };
 }
-async function readBounded(response: Response): Promise<unknown> {
-  const reader = response.body?.getReader();
-  if (!reader) throw new InvalidAnyJevResponseError("Missing decision response body");
-  const decoder = new TextDecoder();
-  let bytes = 0, text = "";
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      bytes += value.byteLength;
-      if (bytes > 65_536) { await reader.cancel(); throw new InvalidAnyJevResponseError("Decision response exceeds limit"); }
-      text += decoder.decode(value, { stream: true });
-    }
-    text += decoder.decode();
-    try { return JSON.parse(text); }
-    catch { throw new InvalidAnyJevResponseError("Malformed decision JSON"); }
-  } finally { reader.releaseLock(); }
-}
-
 /** Experimental, shadow-only adapter for AnyJev's stock Tacit HTTP gateway.
  * Optional Decider protocol validates a locally reported configuration; no remote attestation.
  */
@@ -116,6 +98,7 @@ export class AnyJevVerifier implements Verifier {
   private readonly decider?: DeciderConfig;
   private readonly optionOrder: VerificationVerdict[];
   constructor(options: AnyJevVerifierOptions) {
+    if (options.requireDecisionIdentity && !options.decider) throw new TypeError("Stock Tacit cannot provide strict decision identity");
     const url = new URL(options.endpoint ?? "http://127.0.0.1:8100/v1/decide");
     if (url.protocol !== "http:" || url.hostname !== "127.0.0.1" ||
         url.pathname !== "/v1/decide" || url.username || url.password || url.search || url.hash) {
@@ -141,7 +124,8 @@ export class AnyJevVerifier implements Verifier {
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.beforeRequest = options.beforeRequest;
   }
-  async verify(input: VerifyClaimInput): Promise<Verification> {
+  async verify(input: VerifyClaimInput, options: { signal?: AbortSignal } = {}): Promise<Verification> {
+    if (options.signal?.aborted) throw new AnyJevTransportError("ANYJEV_CANCELLED");
     if (typeof input?.claim !== "string" || !input.claim.trim() || !Array.isArray(input.evidence)) {
       throw new TypeError("Nonempty claim and evidence array required");
     }
@@ -163,26 +147,18 @@ export class AnyJevVerifier implements Verifier {
     const items = [item(input.claim, evidence)];
     if (evidence.length > 1) for (const passage of evidence) items.push(item(input.claim, [passage], true));
     for (const decision of items) decision.options = [...this.optionOrder];
-    const body = JSON.stringify(this.decider ? { items, gatewayFingerprint: this.decider.gatewayFingerprint } : { items });
+    const identified = this.decider ? identifyDecisionItems(items) : undefined;
+    const body = JSON.stringify(this.decider ? { protocol: "anyjev-decider-v2", items: identified, gatewayFingerprint: this.decider.gatewayFingerprint } : { items });
     const payloadBytes = Buffer.byteLength(body);
     if (payloadBytes > 128_000) throw new RangeError("Serialized decision batch exceeds limit; not truncated");
     this.beforeRequest?.({ decisionCount: items.length, payloadBytes });
-    const response = await this.fetchImpl(this.endpoint, {
-      method: "POST", redirect: "error", headers: { "Content-Type": "application/json" },
-      body, signal: AbortSignal.timeout(this.timeoutMs),
-    });
-    if (!response.ok) {
-      // Release the body without reading potentially sensitive error content.
-      await response.body?.cancel().catch(() => undefined);
-      throw new Error("AnyJev gateway HTTP " + response.status);
-    }
-    const result = record(await readBounded(response));
+    const result = record(await postAnyJevJson(this.endpoint, body, this.fetchImpl, this.timeoutMs, options.signal));
     if (!Array.isArray(result?.decisions) || result.decisions.length !== items.length) {
       throw new InvalidAnyJevResponseError("Decision batch size mismatch");
     }
     if (this.decider) {
       const config = record(result.config);
-      if (!config || result.protocol !== "anyjev-decider-v1" ||
+      if (!config || result.protocol !== "anyjev-decider-v2" ||
           result.gatewayFingerprint !== this.decider.gatewayFingerprint ||
           config.modelSha256 !== this.checkpoint || config.level !== this.decider.level ||
           config.prior !== this.decider.prior || config.anyjevVersion !== "0.3.0" ||
@@ -195,7 +171,8 @@ export class AnyJevVerifier implements Verifier {
         throw new InvalidAnyJevResponseError("Gateway fingerprint mismatch");
       }
     }
-    const [aggregate, ...individual] = result.decisions.map(value => parseDecision(value, this.decider));
+    const ordered = identified ? correlateDecisions(identified, result.decisions) : result.decisions;
+    const [aggregate, ...individual] = ordered.map(value => parseDecision(value, this.decider));
     const evidenceIds = aggregate.verdict === "insufficient" ? [] : evidence.filter((_, i) =>
       (evidence.length === 1 ? aggregate : individual[i]).verdict === aggregate.verdict).map(e => e.id);
     return {
@@ -203,10 +180,19 @@ export class AnyJevVerifier implements Verifier {
       confidence: aggregate.confidence, evidenceIds, provider: this.decider ? "anyjev-decider" : "anyjev-tacit",
       rubricFingerprint: ANYJEV_RUBRIC_FINGERPRINT,
       raw: { configuredCheckpoint: this.checkpoint, modelIdentityAttested: false, route: aggregate.route,
+        decisionIdentityVerified: Boolean(identified), decisionIdentityMode: identified ? "request-echo-v2" : "positional",
         optionOrder: [...this.optionOrder],
         passageRoutes: individual.map(d => d.route),
         ...(this.decider ? { level: this.decider.level, gatewayFingerprint: this.decider.gatewayFingerprint,
-          config: result.config, diagnostics: aggregate.diagnostics, passageDiagnostics: individual.map(d => d.diagnostics) } : {}),
+          config: result.config, diagnostics: aggregate.diagnostics, passageDiagnostics: individual.map(d => d.diagnostics),
+          aggregateDecision: { decisionId: identified![0].decisionId, inputSha256: identified![0].inputSha256 },
+          passageDecisions: evidence.map((e, index) => {
+            const position = evidence.length === 1 ? 0 : index + 1;
+            const decision = evidence.length === 1 ? aggregate : individual[index];
+            return { evidenceId: e.id, decisionId: identified![position].decisionId,
+              inputSha256: identified![position].inputSha256, verdict: decision.verdict,
+              probabilities: decision.probabilities, diagnostics: decision.diagnostics };
+          }) } : {}),
         attribution: "independent-passage-verdict",
         researchOnly: true, requiresReview: true },
     };
