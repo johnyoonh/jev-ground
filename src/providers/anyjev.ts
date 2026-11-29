@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { AnyJevTransportError, InvalidAnyJevResponseError, postAnyJevJson } from "./anyjev-transport.js";
+export { AnyJevTransportError, InvalidAnyJevResponseError } from "./anyjev-transport.js";
 import type { Evidence, Verification, VerificationProbabilities, VerificationVerdict, Verifier, VerifyClaimInput } from "../types.js";
 
 const LABELS = ["supported", "contradicted", "insufficient"] as const;
@@ -13,16 +15,14 @@ export const ANYJEV_RUBRIC_FINGERPRINT = createHash("sha256")
   .update(JSON.stringify({ version: "anyjev-ground-v1", labels: LABELS, question: QUESTION, attribution: ATTRIBUTION }))
   .digest("hex");
 
-export class InvalidAnyJevResponseError extends Error {
-  readonly code = "ANYJEV_RESPONSE_INVALID";
-  constructor(message: string) { super(message); this.name = "InvalidAnyJevResponseError"; }
-}
-export interface AnyJevVerifierOptions {
+ export interface AnyJevVerifierOptions {
   /** Expected local checkpoint/configuration identity; the stock gateway does not attest it. */
   checkpoint: string;
   /** Only a numeric IPv4 loopback HTTP gateway is accepted. */
   endpoint?: string;
   timeoutMs?: number;
+  /** Stock Tacit cannot echo request identities; fail closed if strict mode is requested. */
+  requireDecisionIdentity?: boolean;
   fetchImpl?: typeof fetch;
   beforeRequest?: (info: { decisionCount: number; payloadBytes: number }) => void;
 }
@@ -61,25 +61,6 @@ function item(claim: string, evidence: Pick<Evidence, "id" | "text">[], attribut
   return { state: JSON.stringify({ claim, evidence }), question: QUESTION + (attribution ? " " + ATTRIBUTION : ""),
     options: [...LABELS], kind: "choice" };
 }
-async function readBounded(response: Response): Promise<unknown> {
-  const reader = response.body?.getReader();
-  if (!reader) throw new InvalidAnyJevResponseError("Missing decision response body");
-  const decoder = new TextDecoder();
-  let bytes = 0, text = "";
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      bytes += value.byteLength;
-      if (bytes > 65_536) { await reader.cancel(); throw new InvalidAnyJevResponseError("Decision response exceeds limit"); }
-      text += decoder.decode(value, { stream: true });
-    }
-    text += decoder.decode();
-    try { return JSON.parse(text); }
-    catch { throw new InvalidAnyJevResponseError("Malformed decision JSON"); }
-  } finally { reader.releaseLock(); }
-}
-
 /** Experimental, shadow-only adapter for AnyJev's stock Tacit HTTP gateway.
  * Does not implement training-free L0 or attest a model identity.
  */
@@ -90,6 +71,7 @@ export class AnyJevVerifier implements Verifier {
   private readonly checkpoint: string;
   private readonly beforeRequest?: AnyJevVerifierOptions["beforeRequest"];
   constructor(options: AnyJevVerifierOptions) {
+    if (options.requireDecisionIdentity) throw new TypeError("Stock Tacit cannot provide strict decision identity");
     const url = new URL(options.endpoint ?? "http://127.0.0.1:8100/v1/decide");
     if (url.protocol !== "http:" || url.hostname !== "127.0.0.1" ||
         url.pathname !== "/v1/decide" || url.username || url.password || url.search || url.hash) {
@@ -103,7 +85,8 @@ export class AnyJevVerifier implements Verifier {
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.beforeRequest = options.beforeRequest;
   }
-  async verify(input: VerifyClaimInput): Promise<Verification> {
+  async verify(input: VerifyClaimInput, options: { signal?: AbortSignal } = {}): Promise<Verification> {
+    if (options.signal?.aborted) throw new AnyJevTransportError("ANYJEV_CANCELLED");
     if (typeof input?.claim !== "string" || !input.claim.trim() || !Array.isArray(input.evidence)) {
       throw new TypeError("Nonempty claim and evidence array required");
     }
@@ -128,16 +111,7 @@ export class AnyJevVerifier implements Verifier {
     const payloadBytes = Buffer.byteLength(body);
     if (payloadBytes > 128_000) throw new RangeError("Serialized decision batch exceeds limit; not truncated");
     this.beforeRequest?.({ decisionCount: items.length, payloadBytes });
-    const response = await this.fetchImpl(this.endpoint, {
-      method: "POST", redirect: "error", headers: { "Content-Type": "application/json" },
-      body, signal: AbortSignal.timeout(this.timeoutMs),
-    });
-    if (!response.ok) {
-      // Release the body without reading potentially sensitive error content.
-      await response.body?.cancel().catch(() => undefined);
-      throw new Error("AnyJev gateway HTTP " + response.status);
-    }
-    const result = record(await readBounded(response));
+    const result = record(await postAnyJevJson(this.endpoint, body, this.fetchImpl, this.timeoutMs, options.signal));
     if (!Array.isArray(result?.decisions) || result.decisions.length !== items.length) {
       throw new InvalidAnyJevResponseError("Decision batch size mismatch");
     }
@@ -149,6 +123,7 @@ export class AnyJevVerifier implements Verifier {
       confidence: aggregate.confidence, evidenceIds, provider: "anyjev-tacit",
       rubricFingerprint: ANYJEV_RUBRIC_FINGERPRINT,
       raw: { configuredCheckpoint: this.checkpoint, modelIdentityAttested: false, route: aggregate.route,
+        decisionIdentityVerified: false, decisionIdentityMode: "positional",
         passageRoutes: individual.map(d => d.route), attribution: "independent-passage-verdict",
         researchOnly: true, requiresReview: true },
     };

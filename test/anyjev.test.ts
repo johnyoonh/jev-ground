@@ -64,7 +64,7 @@ describe("AnyJevVerifier (offline)", () => {
   });
   it("does not swallow transport failures or blocked admission", async () => {
     const fetchImpl = vi.fn<typeof fetch>().mockRejectedValue(new Error("offline"));
-    await expect(verifier(fetchImpl).verify(example)).rejects.toThrow("offline");
+    await expect(verifier(fetchImpl).verify(example)).rejects.toMatchObject({ code: "ANYJEV_TRANSPORT", message: "ANYJEV_TRANSPORT" });
     const v = new AnyJevVerifier({ checkpoint: "test", fetchImpl, beforeRequest: () => { throw new Error("budget"); } });
     await expect(v.verify(example)).rejects.toThrow("budget");
     expect(fetchImpl).toHaveBeenCalledTimes(1);
