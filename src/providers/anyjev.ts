@@ -17,7 +17,16 @@ export class InvalidAnyJevResponseError extends Error {
   readonly code = "ANYJEV_RESPONSE_INVALID";
   constructor(message: string) { super(message); this.name = "InvalidAnyJevResponseError"; }
 }
+export interface DeciderConfig {
+  level: "raw" | "L0";
+  prior: "none" | "content_free";
+  gatewayFingerprint: string;
+}
 export interface AnyJevVerifierOptions {
+  /** Experimental training-free gateway; omit for stock Tacit. */
+  decider?: DeciderConfig;
+  /** Permute labels deliberately for an order-sensitivity experiment. */
+  optionOrder?: VerificationVerdict[];
   /** Expected local checkpoint/configuration identity; the stock gateway does not attest it. */
   checkpoint: string;
   /** Only a numeric IPv4 loopback HTTP gateway is accepted. */
@@ -36,14 +45,29 @@ function probability(x: unknown): number {
   }
   return x;
 }
-function parseDecision(x: unknown) {
+function parseDecision(x: unknown, config?: DeciderConfig) {
   const obj = record(x);
   const probs = record(obj?.probs);
   if (!obj || !LABELS.includes(obj.answer as VerificationVerdict) ||
       !probs || Object.keys(probs).length !== LABELS.length ||
       !LABELS.every(k => Object.hasOwn(probs, k)) ||
-      (obj.route !== "one_forward" && obj.route !== "cot")) {
-    throw new InvalidAnyJevResponseError("Invalid Tacit decision schema");
+      (!config && obj.route !== "one_forward" && obj.route !== "cot")) {
+    throw new InvalidAnyJevResponseError("Invalid typed decision schema");
+  }
+  let diagnostics: RecordValue | undefined;
+  if (config) {
+    diagnostics = record(obj.diagnostics);
+    if (obj.level !== config.level || Object.hasOwn(obj, "route") ||
+        !diagnostics || diagnostics.permutations !== (config.level === "L0" ? 3 : 1) ||
+        diagnostics.prior_method !== config.prior ||
+        diagnostics.prior_strength !== (config.prior === "none" ? 0 : 1)) {
+      throw new InvalidAnyJevResponseError("Decider level, prior or rotation mismatch");
+    }
+    probability(diagnostics.answer_mass);
+    if (config.level === "L0") {
+      probability(diagnostics.order_flip_raw);
+      probability(diagnostics.order_flip_l0);
+    }
   }
   const probabilities: VerificationProbabilities = {
     supported: probability(probs.supported), contradicted: probability(probs.contradicted),
@@ -55,7 +79,7 @@ function parseDecision(x: unknown) {
       probabilities[verdict] + 0.000001 < Math.max(...values)) {
     throw new InvalidAnyJevResponseError("Inconsistent decision distribution");
   }
-  return { verdict, probabilities, confidence: probabilities[verdict], route: obj.route };
+  return { verdict, probabilities, confidence: probabilities[verdict], route: obj.route, diagnostics };
 }
 function item(claim: string, evidence: Pick<Evidence, "id" | "text">[], attribution = false) {
   return { state: JSON.stringify({ claim, evidence }), question: QUESTION + (attribution ? " " + ATTRIBUTION : ""),
@@ -81,7 +105,7 @@ async function readBounded(response: Response): Promise<unknown> {
 }
 
 /** Experimental, shadow-only adapter for AnyJev's stock Tacit HTTP gateway.
- * Does not implement training-free L0 or attest a model identity.
+ * Optional Decider protocol validates a locally reported configuration; no remote attestation.
  */
 export class AnyJevVerifier implements Verifier {
   private readonly endpoint: string;
@@ -89,6 +113,8 @@ export class AnyJevVerifier implements Verifier {
   private readonly fetchImpl: typeof fetch;
   private readonly checkpoint: string;
   private readonly beforeRequest?: AnyJevVerifierOptions["beforeRequest"];
+  private readonly decider?: DeciderConfig;
+  private readonly optionOrder: VerificationVerdict[];
   constructor(options: AnyJevVerifierOptions) {
     const url = new URL(options.endpoint ?? "http://127.0.0.1:8100/v1/decide");
     if (url.protocol !== "http:" || url.hostname !== "127.0.0.1" ||
@@ -97,6 +123,18 @@ export class AnyJevVerifier implements Verifier {
     }
     if (typeof options.checkpoint !== "string" || !options.checkpoint.trim()) throw new TypeError("Checkpoint identifier required");
     this.checkpoint = options.checkpoint;
+    this.optionOrder = options.optionOrder ? [...options.optionOrder] : [...LABELS];
+    if (this.optionOrder.length !== 3 || new Set(this.optionOrder).size !== 3 ||
+        !this.optionOrder.every(x => LABELS.includes(x))) throw new TypeError("Invalid option order");
+    if (options.decider) {
+      const d = options.decider;
+      if (!["raw", "L0"].includes(d.level) || !["none", "content_free"].includes(d.prior) ||
+          (d.level === "raw" && d.prior !== "none") ||
+          !/^[a-f0-9]{64}$/.test(d.gatewayFingerprint) || !/^[a-f0-9]{64}$/.test(this.checkpoint)) {
+        throw new TypeError("Decider requires pinned model SHA-256, gateway fingerprint and valid level/prior");
+      }
+      this.decider = { ...d };
+    }
     this.endpoint = url.href;
     this.timeoutMs = options.timeoutMs ?? 60_000;
     if (!Number.isInteger(this.timeoutMs) || this.timeoutMs < 1 || this.timeoutMs > 300_000) throw new RangeError("Invalid timeout");
@@ -124,7 +162,8 @@ export class AnyJevVerifier implements Verifier {
     };
     const items = [item(input.claim, evidence)];
     if (evidence.length > 1) for (const passage of evidence) items.push(item(input.claim, [passage], true));
-    const body = JSON.stringify({ items });
+    for (const decision of items) decision.options = [...this.optionOrder];
+    const body = JSON.stringify(this.decider ? { items, gatewayFingerprint: this.decider.gatewayFingerprint } : { items });
     const payloadBytes = Buffer.byteLength(body);
     if (payloadBytes > 128_000) throw new RangeError("Serialized decision batch exceeds limit; not truncated");
     this.beforeRequest?.({ decisionCount: items.length, payloadBytes });
@@ -141,16 +180,40 @@ export class AnyJevVerifier implements Verifier {
     if (!Array.isArray(result?.decisions) || result.decisions.length !== items.length) {
       throw new InvalidAnyJevResponseError("Decision batch size mismatch");
     }
-    const [aggregate, ...individual] = result.decisions.map(parseDecision);
+    if (this.decider) {
+      const config = record(result.config);
+      if (!config || result.protocol !== "anyjev-decider-v1" ||
+          result.gatewayFingerprint !== this.decider.gatewayFingerprint ||
+          config.modelSha256 !== this.checkpoint || config.level !== this.decider.level ||
+          config.prior !== this.decider.prior || config.anyjevVersion !== "0.3.0" ||
+          config.backend !== "llama.cpp" || config.adaptiveShifts !== false ||
+          config.canonicalOrder !== (this.decider.level === "L0")) {
+        throw new InvalidAnyJevResponseError("Gateway configuration mismatch");
+      }
+      const canonical = JSON.stringify(Object.fromEntries(Object.entries(config).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)));
+      if (createHash("sha256").update(canonical).digest("hex") !== this.decider.gatewayFingerprint) {
+        throw new InvalidAnyJevResponseError("Gateway fingerprint mismatch");
+      }
+    }
+    const [aggregate, ...individual] = result.decisions.map(value => parseDecision(value, this.decider));
     const evidenceIds = aggregate.verdict === "insufficient" ? [] : evidence.filter((_, i) =>
       (evidence.length === 1 ? aggregate : individual[i]).verdict === aggregate.verdict).map(e => e.id);
     return {
       claim: input.claim, verdict: aggregate.verdict, probabilities: aggregate.probabilities,
-      confidence: aggregate.confidence, evidenceIds, provider: "anyjev-tacit",
+      confidence: aggregate.confidence, evidenceIds, provider: this.decider ? "anyjev-decider" : "anyjev-tacit",
       rubricFingerprint: ANYJEV_RUBRIC_FINGERPRINT,
       raw: { configuredCheckpoint: this.checkpoint, modelIdentityAttested: false, route: aggregate.route,
-        passageRoutes: individual.map(d => d.route), attribution: "independent-passage-verdict",
+        passageRoutes: individual.map(d => d.route),
+        ...(this.decider ? { level: this.decider.level, gatewayFingerprint: this.decider.gatewayFingerprint,
+          config: result.config, diagnostics: aggregate.diagnostics, passageDiagnostics: individual.map(d => d.diagnostics) } : {}),
+        attribution: "independent-passage-verdict",
         researchOnly: true, requiresReview: true },
     };
+  }
+}
+
+export class AnyJevDeciderVerifier extends AnyJevVerifier {
+  constructor(options: AnyJevVerifierOptions & { decider: DeciderConfig }) {
+    super({ ...options, endpoint: options.endpoint ?? "http://127.0.0.1:8101/v1/decide" });
   }
 }
