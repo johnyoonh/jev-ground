@@ -226,7 +226,7 @@ export class JevVerifier implements BatchVerifier {
     }
 
     const client = this.getClient();
-    const state = single
+    const state: Record<string, string | string[] | { id: string; text: string }[]> = single
       ? { claim: inputs[0].claim, evidence }
       : { claims: inputs.map(input => input.claim), evidence };
     this.beforeRequest?.({
