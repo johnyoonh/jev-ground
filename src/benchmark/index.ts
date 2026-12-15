@@ -6,3 +6,4 @@ export * from "./cli.js";
 export * from "./reliable.js";
 export * from "./adversarial.js";
 export * from "./batching.js";
+export * from "./hosted-comparison.js";
